@@ -4,6 +4,7 @@ import (
 	"embed"
 	"io/fs"
 	"os"
+	"sync"
 
 	"github.com/wrouesnel/interface_convention"
 
@@ -42,6 +43,17 @@ func (p *P) Type() Discriminant {
 	return "p-type"
 }
 
+// M has several defaults, so the defaults' document has room to append to.
+type M struct {
+	A string `yaml:"a"`
+	B string `yaml:"b"`
+	C string `yaml:"c"`
+}
+
+func (m *M) Type() Discriminant {
+	return "m-type"
+}
+
 type X struct{}
 
 func (x *X) Type() Discriminant {
@@ -58,6 +70,7 @@ func Types() []I {
 		new(S),
 		new(P),
 		new(X),
+		new(M),
 	}
 }
 
@@ -83,4 +96,31 @@ func (p *ProviderSuite) TestProviderGeneric(c *C) {
 	c.Check(r.ListOf[1].(*S).S, Equals, "default value")
 	c.Check(r.ListOf[2].(*S).S, Equals, "non-default config")
 	c.Check(r.ListOf[3].(*X).Type(), Equals, Discriminant("x-type"))
+}
+
+// TestDefaultInterfaceForConcurrently tests that defaults are applied by many goroutines at once
+// (which share the defaults' document) without changing it.
+func (p *ProviderSuite) TestDefaultInterfaceForConcurrently(c *C) {
+	provider := Provider()
+	const goroutines, iterations = 16, 100
+	results := make(chan string, goroutines*iterations)
+	var wg sync.WaitGroup
+	for range goroutines {
+		wg.Go(func() {
+			for range iterations {
+				value, err := provider.DefaultInterfaceFor("m-type")
+				if err != nil {
+					results <- err.Error()
+					continue
+				}
+				m := value.(*M)
+				results <- m.A + ", " + m.B + ", " + m.C
+			}
+		})
+	}
+	wg.Wait()
+	close(results)
+	for result := range results {
+		c.Assert(result, Equals, "default a, default b, default c")
+	}
 }

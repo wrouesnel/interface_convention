@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 
 	"go.yaml.in/yaml/v4"
 )
@@ -134,8 +135,10 @@ func DefaultUnmarshaler(typ reflect.Type, defaults *yaml.Node) yaml.Option {
 			}
 		}
 
-		// Inject a top level merge to the configuration pointing to the defaults tree
-		newnode.Content = append(node.Content,
+		// Inject a top level merge to the configuration pointing to the defaults tree. The content
+		// is copied first: node may be shared (i.e. the defaults' document, which many goroutines
+		// load at once), and appending to its content would write into its spare capacity.
+		newnode.Content = append(slices.Clip(node.Content),
 			&yaml.Node{
 				Kind:  yaml.ScalarNode,
 				Tag:   "!!merge",

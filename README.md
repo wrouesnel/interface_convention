@@ -19,26 +19,69 @@ my_object:
       specialBInt: 10
 ```
 
-and deserialize it in one shot to a Go lang struct defined as:
+and deserialize it in one shot to a Go struct:
 
 ```go
-type MyObject struct {
-	Contents: []InterfaceSpecialties `yaml:"contents"`
-}
+type SpecialtyType string
+
+func (s SpecialtyType) IsValid() bool { return s != "" }
 
 type InterfaceSpecialties interface {
-    Type() SpecialtyType	
+	Type() SpecialtyType
 }
 
 type InterfaceSpecialtyA struct {
 	SpecialA string `yaml:"specialA"`
 }
 
+func (*InterfaceSpecialtyA) Type() SpecialtyType { return "interface_specialty_a" }
+
 type InterfaceSpecialtyB struct {
-    SpecialA int `yaml:"specialBInt"`
+	SpecialBInt int `yaml:"specialBInt"`
+}
+
+func (*InterfaceSpecialtyB) Type() SpecialtyType { return "interface_specialty_b" }
+
+type MyObject struct {
+	Contents []InterfaceSpecialties `yaml:"contents"`
+}
+
+// Each type has its defaults in defaults/<type>.yml. The file may be empty.
+//
+//go:embed defaults/*.yml
+var defaultFiles embed.FS
+
+func load(input []byte) (*MyObject, error) {
+	defaults, err := fs.Sub(defaultFiles, "defaults")
+	if err != nil {
+		return nil, err
+	}
+	provider := interface_convention.CommonProvider(func() []InterfaceSpecialties {
+		return []InterfaceSpecialties{new(InterfaceSpecialtyA), new(InterfaceSpecialtyB)}
+	}, defaults)
+
+	var config struct {
+		MyObject MyObject `yaml:"my_object"`
+	}
+	err = yaml.Load(input, &config, provider.YamlOption(), provider.DefaultYamlOption())
+	return &config.MyObject, err
 }
 ```
 
 It does require some boilerplate to make this work, but once setup it will generally just work
-and vastly eases complicated configuration schemes. Namely, you want to use `github.com/abice/go-enum`
-to define your enums.
+and vastly eases complicated configuration schemes. For more than a few types, you want to use
+`github.com/abice/go-enum` to define your enums.
+
+## Rules
+
+- `type` and `config` are the only keys allowed next to each other. Anything else is an error, so that
+  a misspelled `config` is not mistaken for a missing one.
+- A missing or null `config` is the same as an empty one: the defaults apply.
+- An object's own keys take precedence over keys it merges with `<<`, and those take precedence over the
+  defaults. A nested mapping replaces the default for its key as a whole.
+- `CommonProvider` panics if a type has no defaults file, or if the file is invalid.
+
+## Installation
+
+The patched version of `go.yaml.in/yaml/v4` is selected with a `replace` directive. Go ignores those of
+dependencies, so copy the one in this module's `go.mod` to your own.

@@ -3,12 +3,14 @@
 package interface_convention
 
 import (
+	"encoding"
 	"errors"
 	"fmt"
 	"reflect"
 	"slices"
 
 	"go.yaml.in/yaml/v4"
+	"go.yaml.in/yaml/v4/plugin/customtype"
 )
 
 // Discriminator is the type specification for how interface discriminators work.
@@ -23,18 +25,28 @@ type InterfaceType[K Discriminator] interface {
 	Type() K
 }
 
+// discriminated is the representation of an interface value.
+type discriminated struct {
+	Type   yaml.Node
+	Config yaml.Node
+}
+
 // InterfaceConvention generates a yaml.Option which provides a custom marshaller for the given interface,
 // rather than concrete type.
+//
+// Values are represented as a mapping with the keys "type" and "config". Any other key is an error.
+// A missing or null config is the same as an empty one.
 func InterfaceConvention[K Discriminator, T InterfaceType[K]](typeMap map[K]reflect.Type) yaml.Option {
+	return yaml.WithPlugin(customtype.New(interfaceConvention[K, T](typeMap)...))
+}
 
+func interfaceConvention[K Discriminator, T InterfaceType[K]](typeMap map[K]reflect.Type) []customtype.Option {
 	// marshaler simply substitutes the object being encoded for a type discriminated version
 	marshaler := func(i any) (any, error) {
-		if i == nil {
-			return nil, nil
-		}
 		// type parameters guarantee this is valid
 		ic := (i).(T)
 
+		// Config must not have the type T, or this function would be called for it again.
 		value := struct {
 			Type   K
 			Config any
@@ -47,33 +59,27 @@ func InterfaceConvention[K Discriminator, T InterfaceType[K]](typeMap map[K]refl
 	}
 
 	unmarshaler := func(out any, node *yaml.Node) error {
-		var contentType K
-		var configNode *yaml.Node
-		// We have a fairly raw representation here, so what we want to do is look for pairs of nodes.
-		for i := 0; i < len(node.Content); i += 2 {
-			switch node.Content[i].Value {
-			case "type":
-				if i+1 < len(node.Content) {
-					contentType = K(node.Content[i+1].Value)
-				}
-			case "config":
-				if i+1 < len(node.Content) {
-					configNode = node.Content[i+1]
-				}
+		// Let the library handle aliases, merge keys, and duplicate or unknown keys.
+		var value discriminated
+		if err := node.Load(&value, yaml.WithKnownFields()); err != nil {
+			return err
+		}
+		var name string
+		if !value.Type.IsZero() {
+			if err := value.Type.Load(&name); err != nil {
+				return err
 			}
 		}
 
 		// If it's valid then the provider can supply it
-		if !contentType.IsValid() {
+		contentType := K(name)
+		if name == "" || !contentType.IsValid() {
 			return &UnmarshalError{
 				Node: node,
 				Err:  errors.New("no content type could be found"),
 			}
 		}
 
-		var err error
-		// We should have been handed a pointer to the interface for our input,
-		// so this scary looking dereference works.
 		concreteTyp, ok := typeMap[contentType]
 		if !ok {
 			return &UnmarshalError{
@@ -82,80 +88,130 @@ func InterfaceConvention[K Discriminator, T InterfaceType[K]](typeMap map[K]refl
 			}
 		}
 
-		// Only remake the object if the interface is nil, otherwise we want to
-		// unmarshal into it. This trips right over Go's weird handling of pointers
-		// to interfaces which are nil and so is quite verbose
-		if reflect.ValueOf(out).Elem().IsNil() {
-			*(out.(*T)) = reflect.New(concreteTyp).Interface().(T)
-			if err != nil {
-				return &UnmarshalError{
-					Node: node,
-					Err:  err,
-				}
-			}
+		// Unmarshal into an existing object if it has the requested type, otherwise make one.
+		target := out.(*T)
+		existing := reflect.ValueOf(*target)
+		if !existing.IsValid() || existing.Type() != reflect.PointerTo(concreteTyp) || existing.IsNil() {
+			*target = reflect.New(concreteTyp).Interface().(T)
 		}
 
 		// Replace the decoding context.
 		return &yaml.SubstituteError{
-			Node:        configNode,
+			Node:        configNode(&value.Config, node, concreteTyp),
 			Dereference: true,
 		}
 	}
-	var interfaceType T
-	typ := reflect.TypeOf(&interfaceType).Elem()
+	typ := reflect.TypeFor[T]()
 
-	return yaml.Options(yaml.WithCustomTypeMarshaler(typ, marshaler), yaml.WithCustomTypeUnmarshaler(typ, unmarshaler))
+	return []customtype.Option{
+		customtype.WithMarshaler(typ, marshaler),
+		customtype.WithUnmarshaler(typ, unmarshaler),
+	}
+}
+
+// configNode returns the node to unmarshal into the given type. A missing or null config becomes an
+// empty mapping where that is possible, so that defaults are applied.
+func configNode(config, parent *yaml.Node, typ reflect.Type) *yaml.Node {
+	value := config
+	if value.Kind == yaml.AliasNode {
+		value = value.Alias
+	}
+	if !value.IsZero() && value.ShortTag() != "!!null" {
+		return config
+	}
+	isText := reflect.PointerTo(typ).Implements(reflect.TypeFor[encoding.TextUnmarshaler]())
+	if isText || typ.Kind() != reflect.Struct && typ.Kind() != reflect.Map {
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null", Value: "null"}
+	}
+	return &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Line: parent.Line, Column: parent.Column}
 }
 
 // DefaultUnmarshaler creates an unmarshaller which handles a custom reflect.Type
+//
+// The defaults are merged into the mapping which is being unmarshalled. Its own keys take precedence
+// over keys which it merges from elsewhere, and those take precedence over the defaults. As with any YAML
+// merge, a nested mapping replaces the default for its key as a whole.
 func DefaultUnmarshaler(typ reflect.Type, defaults *yaml.Node) yaml.Option {
+	return yaml.WithPlugin(customtype.New(defaultUnmarshaler(typ, defaults)))
+}
+
+func defaultUnmarshaler(typ reflect.Type, defaults *yaml.Node) customtype.Option {
 	// Configure the default document as a defaults node (note: this assumes raw defaults - you will need more code
 	// if you get fancy).
 	const anchorName = "defaults"
-	defaults = defaults.Content[0]
-	defaults.Anchor = anchorName
+	root, err := defaultsRoot(defaults)
+	if root != nil {
+		// Copy the node, so that the caller's is not changed.
+		anchored := *root
+		anchored.Anchor = anchorName
+		root = &anchored
+	}
 
-	// Make the unmarshaller
-	unmarshaler := func(out any, node *yaml.Node) error {
-		// Make a copy of the top-level node and then inject a merge key for the defaults configuration
-		newnode := *node
-
-		// We have to randomize the value field of the merge tag because this injection takes place
-		// past when merge tags would be processed, *and* because if we have nested structs inheriting
-		// defaults multiple times, then it's possible to have multiple merge tags in the tree.
-		autoNum := 0
-		mergeTagValue := fmt.Sprintf("_%s_%v", anchorName, autoNum)
-		knownValues := map[string]struct{}{}
-		for _, n := range node.Content {
-			knownValues[n.Value] = struct{}{}
-			// generate autonums till we find one which doesn't collide
-			for found := true; found != false; _, found = knownValues[mergeTagValue] {
-				autoNum += 1
-				mergeTagValue = fmt.Sprintf("_%s_%v", anchorName, autoNum)
-			}
+	return customtype.WithUnmarshaler(typ, func(out any, node *yaml.Node) error {
+		if err != nil {
+			return fmt.Errorf("%v: %w", typ, err)
 		}
-
-		// Inject a top level merge to the configuration pointing to the defaults tree. The content
-		// is copied first: node may be shared (i.e. the defaults' document, which many goroutines
-		// load at once), and appending to its content would write into its spare capacity.
-		newnode.Content = append(slices.Clip(node.Content),
-			&yaml.Node{
-				Kind:  yaml.ScalarNode,
-				Tag:   "!!merge",
-				Value: mergeTagValue,
-			},
-			&yaml.Node{
-				Kind:  yaml.AliasNode,
-				Alias: defaults,
-				Value: anchorName,
-			},
-		)
+		if root == nil || node.Kind != yaml.MappingNode {
+			return &yaml.SubstituteError{Once: true}
+		}
 
 		// Notify the decoder to re-run decoding
 		return &yaml.SubstituteError{
-			Node: &newnode,
+			Node: withMerge(node, &yaml.Node{Kind: yaml.AliasNode, Alias: root, Value: anchorName}),
 			Once: true,
 		}
+	})
+}
+
+// defaultsRoot returns the mapping which holds the defaults, or nil if there are none.
+func defaultsRoot(defaults *yaml.Node) (*yaml.Node, error) {
+	if defaults != nil && defaults.Kind == yaml.DocumentNode {
+		if len(defaults.Content) == 0 {
+			return nil, nil
+		}
+		defaults = defaults.Content[0]
 	}
-	return yaml.WithCustomTypeUnmarshaler(typ, unmarshaler)
+	switch {
+	case defaults == nil, defaults.IsZero(), defaults.ShortTag() == "!!null":
+		return nil, nil
+	case defaults.Kind != yaml.MappingNode:
+		return nil, errors.New("defaults must be a mapping")
+	}
+	return defaults, nil
+}
+
+// withMerge returns a copy of the mapping which also merges source, with the lowest precedence.
+//
+// The content is always copied: node may be shared (i.e. the defaults' document, which many goroutines
+// load at once).
+func withMerge(node, source *yaml.Node) *yaml.Node {
+	merged := *node
+	merged.Content = slices.Clone(node.Content)
+
+	// Only one merge key is allowed in a mapping, so extend the last one if there is any. An earlier one is
+	// left in place, for the decoder to report.
+	for i := len(merged.Content) - 2; i >= 0; i -= 2 {
+		if merged.Content[i].ShortTag() != "!!merge" {
+			continue
+		}
+		// Earlier sources take precedence.
+		existing := merged.Content[i+1]
+		sources := []*yaml.Node{existing}
+		if existing.Kind == yaml.SequenceNode {
+			sources = slices.Clone(existing.Content)
+		}
+		merged.Content[i+1] = &yaml.Node{
+			Kind:    yaml.SequenceNode,
+			Tag:     "!!seq",
+			Content: append(sources, source),
+			Line:    existing.Line,
+			Column:  existing.Column,
+		}
+		return &merged
+	}
+
+	merged.Content = append(merged.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!merge", Value: "<<", Line: node.Line, Column: node.Column},
+		source)
+	return &merged
 }

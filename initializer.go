@@ -7,10 +7,12 @@ import (
 	"io"
 	"io/fs"
 	"reflect"
+	"slices"
 
 	"github.com/samber/lo"
 	"go.uber.org/multierr"
 	"go.yaml.in/yaml/v4"
+	"go.yaml.in/yaml/v4/plugin/customtype"
 )
 
 // CommonMapper should be implemented by Mapper to allow Mappers to be nested.
@@ -45,77 +47,103 @@ type provider[K Discriminator, T InterfaceType[K]] struct {
 	discMap map[reflect.Type]K
 	// defaultsMap
 	defaultsMap map[K]*yaml.Node
-	// interfacers are YAML custom marshaller/unmarshallers which apply a default merge tree
+	// interfacers is the YAML custom marshaller/unmarshaller for the interface
 	interfacers yaml.Option
-	// defaulters are YAML unmarshallers which apply a default merge tree
-	defaulters []yaml.Option
+	// defaulters are the YAML unmarshallers which apply a default merge tree
+	defaulters yaml.Option
 	// mappers are subordinate mapper instances which are providing decoding and defaults for
 	// any nested interface types.
 	mappers []CommonMapper
 }
 
-// NewProvider initializes a new object provider which can initialize objects with a given set of defaults. Errors are returned if a default file cannot be
-// loaded, but the provider will be functional. If a name collision in the discriminant is found, nil is returned as well as an error.
+// NewProvider initializes a new object provider which can initialize objects with a given set of defaults. Errors are
+// returned if a default file cannot be loaded, but the provider will be functional without those defaults. If a sample
+// is nil, or a name collision in the discriminant is found, nil is returned as well as an error.
+//
+// An empty default file means that a type has no defaults.
 func NewProvider[K Discriminator, T InterfaceType[K]](values []T, defaultFunc func(K) ([]byte, error), mappers ...CommonMapper) (*provider[K, T], error) {
 	var err error
-	defaulters := make([]yaml.Option, 0)
+	var defaulters []customtype.Option
 
 	typeMap := map[K]reflect.Type{}
 	discMap := map[reflect.Type]K{}
 	defaultsMap := map[K]*yaml.Node{}
 
-	hasNameCollisions := false
-	for _, t := range values {
-		objectType := reflect.Indirect(reflect.ValueOf(t)).Type()
-		if existingType, found := typeMap[t.Type()]; found {
-			err = multierr.Append(err, fmt.Errorf("discriminant name collision: %v is identified with %v so %v cannot be registered", existingType.String(), t.Type(), objectType.String()))
-			hasNameCollisions = true
+	hasInvalidTypes := false
+	for i, t := range values {
+		sample := reflect.ValueOf(t)
+		if !sample.IsValid() {
+			err = multierr.Append(err, fmt.Errorf("sample %v is a nil interface", i))
+			hasInvalidTypes = true
+			continue
 		}
-		typeMap[t.Type()] = objectType
-		discMap[objectType] = t.Type()
-
-		if defaultFunc != nil {
-			// Build the default providers for the YAML
-			defaultConfig, lerr := defaultFunc(t.Type())
-			if lerr != nil {
-				err = multierr.Append(err, fmt.Errorf("no default for type %T could be loaded: %w", t, lerr))
+		objectType := sample.Type()
+		if objectType.Kind() == reflect.Pointer {
+			objectType = objectType.Elem()
+			if sample.IsNil() {
+				t = reflect.New(objectType).Interface().(T)
 			}
+		}
+		name := t.Type()
 
-			typNode := new(yaml.Node)
-			loader, err := yaml.NewLoader(bytes.NewReader(defaultConfig), yaml.WithV4Defaults())
-			if err != nil {
-				return nil, fmt.Errorf("could not configure loader for built in default: %v %w", objectType, err)
-			}
+		if existingType, found := typeMap[name]; found {
+			err = multierr.Append(err, fmt.Errorf("discriminant name collision: %v is identified with %v so %v cannot be registered", existingType.String(), name, objectType.String()))
+			hasInvalidTypes = true
+			continue
+		}
+		typeMap[name] = objectType
+		discMap[objectType] = name
 
-			if err := loader.Load(typNode); errors.Is(err, io.EOF) {
-
-			} else if err != nil {
-				return nil, fmt.Errorf("could not load built in default: %v (%s) %w", objectType, t.Type(), err)
-			} else {
-				defaultsMap[t.Type()] = typNode
-				defaulters = append(defaulters, DefaultUnmarshaler(objectType, typNode))
-			}
+		if defaultFunc == nil {
+			continue
+		}
+		// Build the default providers for the YAML
+		defaultsNode, lerr := loadDefaults(name, defaultFunc)
+		if lerr != nil {
+			err = multierr.Append(err, fmt.Errorf("no default for type %v (%v) could be loaded: %w", objectType, name, lerr))
+			continue
+		}
+		if defaultsNode != nil {
+			defaultsMap[name] = defaultsNode
+			defaulters = append(defaulters, defaultUnmarshaler(objectType, defaultsNode))
 		}
 	}
 
-	if hasNameCollisions {
+	if hasInvalidTypes {
 		return nil, err
 	}
 
-	if mappers == nil {
-		mappers = []CommonMapper{}
-	}
-
 	return &provider[K, T]{
-		typeMap,
-		discMap,
-		defaultsMap,
-		InterfaceConvention[K, T](typeMap),
-		defaulters,
-		mappers[:],
-	}, nil
+		typeMap:     typeMap,
+		discMap:     discMap,
+		defaultsMap: defaultsMap,
+		interfacers: InterfaceConvention[K, T](typeMap),
+		defaulters:  yaml.WithPlugin(customtype.New(defaulters...)),
+		mappers:     slices.Clone(mappers),
+	}, err
 }
 
+// loadDefaults returns the mapping with the defaults for the given name, or nil if there are none.
+func loadDefaults[K Discriminator](name K, defaultFunc func(K) ([]byte, error)) (*yaml.Node, error) {
+	config, err := defaultFunc(name)
+	if err != nil {
+		return nil, err
+	}
+	node := new(yaml.Node)
+	loader, err := yaml.NewLoader(bytes.NewReader(config), yaml.WithV4Defaults())
+	if err != nil {
+		return nil, err
+	}
+	if err := loader.Load(node); errors.Is(err, io.EOF) {
+		return nil, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("could not load built in default: %w", err)
+	}
+	return defaultsRoot(node)
+}
+
+// CommonProvider initializes a new object provider with defaults from the files named "<discriminant>.yml".
+// Every type needs a file, which may be empty. It panics if the provider or any of the defaults cannot be loaded.
 func CommonProvider[K Discriminator, T InterfaceType[K]](typesFn func() []T,
 	defaults fs.FS, providers ...CommonMapper) Mapper[K, T] {
 
@@ -146,7 +174,7 @@ func (d *provider[K, T]) DefaultYamlOption() yaml.Option {
 		options = append(options, mapper.DefaultYamlOption())
 	}
 
-	options = append(options, d.defaulters...)
+	options = append(options, d.defaulters)
 
 	return yaml.Options(options...)
 }
@@ -185,7 +213,11 @@ func (d *provider[K, T]) DefaultInterfaceFor(k K) (T, error) {
 	}
 	r := reflect.New(t).Interface()
 
-	defaultsNode := d.defaultsMap[k]
+	defaultsNode, found := d.defaultsMap[k]
+	if !found {
+		// There are no defaults, so the new object is complete.
+		return r.(T), nil
+	}
 
 	// Important: DefaultYamlOption is needed to get defaults to be applied.
 	if err := defaultsNode.Load(r, d.YamlOption(), d.DefaultYamlOption()); err != nil {
@@ -198,7 +230,10 @@ func (d *provider[K, T]) DefaultInterfaceFor(k K) (T, error) {
 }
 
 func (d *provider[K, T]) DiscriminantFor(i T) K {
-	t := reflect.Indirect(reflect.ValueOf(i)).Type()
+	t := reflect.TypeOf(i)
+	if t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
 	return d.discMap[t]
 }
 
@@ -226,9 +261,14 @@ func New[E any, EP interface {
 	var sample E
 
 	// Call the interface builder method...
-	var err error
-	var result any
-	result, err = provider.DefaultInterfaceFor(EP(&sample).Type())
-	// ...and then narrow the interface via this hack (which we forcibly make true elsewhere)
-	return result.(*E), err
+	result, err := provider.DefaultInterfaceFor(EP(&sample).Type())
+	if err != nil {
+		return nil, err
+	}
+	// ...and then narrow the interface. This fails if another type is registered with the same discriminant.
+	object, ok := any(result).(*E)
+	if !ok {
+		return nil, fmt.Errorf("%T is registered for %v, not %T", result, EP(&sample).Type(), &sample)
+	}
+	return object, nil
 }

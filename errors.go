@@ -21,16 +21,21 @@ type UnmarshalError struct {
 }
 
 func (u *UnmarshalError) Error() string {
-	m := map[string]interface{}{}
-	err := u.Node.Load(m)
-	if err != nil {
-		return fmt.Sprintf("Position: %v:%v\nError:%v\n", u.Node.Line, u.Node.Column, err.Error())
+	if u.Node == nil {
+		return u.Err.Error()
+	}
+	message := fmt.Sprintf("Position: %v:%v\nError:%v\n", u.Node.Line, u.Node.Column, u.Err)
+
+	// Show the content if possible, but never hide the actual error if it isn't.
+	m := map[string]any{}
+	if err := u.Node.Load(&m); err != nil {
+		return message
 	}
 	b, err := yaml.Dump(m)
 	if err != nil {
-		return fmt.Sprintf("Position: %v:%v\nError:%v\n", u.Node.Line, u.Node.Column, err.Error())
+		return message
 	}
-	return fmt.Sprintf("Position: %v:%v\nError:%v\n%v", u.Node.Line, u.Node.Column, u.Err.Error(), string(b))
+	return message + string(b)
 }
 
 func (u *UnmarshalError) Unwrap() error {

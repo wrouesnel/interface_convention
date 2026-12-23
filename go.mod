@@ -15,4 +15,4 @@ require (
 	golang.org/x/text v0.42.0 // indirect
 )
 
-replace go.yaml.in/yaml/v4 => github.com/wrouesnel/yaml.go-yaml/v4 v4.0.0-20260918015114-84d82f5038cd
+replace go.yaml.in/yaml/v4 => github.com/wrouesnel/yaml.go-yaml/v4 v4.0.0-20261223064926-08d3bf1614dd
